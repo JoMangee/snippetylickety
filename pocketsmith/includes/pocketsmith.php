@@ -67,13 +67,12 @@ function pocketsmith_generate_pkce(): array {
     return ['verifier' => $verifier, 'challenge' => $challenge];
 }
 
-// Supports old test usage with optional explicit arguments.
-function pocketsmith_auth_url(?string $developerKey = null, ?string $redirectUri = null, ?string $challenge = null, ?string $state = null): string {
+function pocketsmith_auth_url(?string $clientId = null, ?string $redirectUri = null, ?string $challenge = null, ?string $state = null): string {
     $config = pocketsmith_get_config();
     $pkce = pocketsmith_generate_pkce();
 
     $params = [
-        'client_id' => $developerKey ?? $config['developer_key'],
+        'client_id' => $clientId ?? '',
         'redirect_uri' => $redirectUri ?? $config['redirect_uri'],
         'response_type' => 'code',
         'code_challenge' => $challenge ?? $pkce['challenge'],
@@ -85,7 +84,42 @@ function pocketsmith_auth_url(?string $developerKey = null, ?string $redirectUri
     return 'https://mcp-readonly.pocketsmith.com/oauth/authorize?' . http_build_query($params);
 }
 
+function pocketsmith_register_client(string $redirectUri): array {
+    if (!function_exists('curl_init')) {
+        return ['error' => 'Client registration requires the PHP cURL extension.'];
+    }
+    $ch = curl_init('https://mcp-readonly.pocketsmith.com/oauth/register');
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json', 'Accept: application/json']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode([
+        'client_name' => 'PocketSmith MCP Bridge',
+        'redirect_uris' => [$redirectUri],
+        'grant_types' => ['authorization_code', 'refresh_token'],
+        'response_types' => ['code'],
+        'token_endpoint_auth_method' => 'none',
+    ]));
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+    $response = curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $error = curl_error($ch);
+    curl_close($ch);
+
+    if ($response === false) {
+        return ['error' => 'Client registration request failed: ' . $error];
+    }
+    $result = json_decode($response, true);
+    if ($status < 200 || $status >= 300 || !is_array($result) || empty($result['client_id']) || !is_string($result['client_id'])) {
+        return ['error' => 'Client registration failed (HTTP ' . $status . ').'];
+    }
+    return ['client_id' => $result['client_id']];
+}
+
 function pocketsmith_exchange_token(string $code): array {
+    if (!function_exists('curl_init')) {
+        error_log('PocketSmith token exchange requires the PHP cURL extension');
+        return ['error' => 'PHP cURL extension missing'];
+    }
     $config = pocketsmith_get_config();
     $session = pocketsmith_load_session();
 
@@ -94,16 +128,28 @@ function pocketsmith_exchange_token(string $code): array {
     curl_setopt($ch, CURLOPT_POST, true);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([
         'grant_type' => 'authorization_code',
-        'client_id' => $config['developer_key'],
+        'client_id' => $session['oauth_client_id'] ?? '',
         'code' => $code,
         'redirect_uri' => $config['redirect_uri'],
         'code_verifier' => $session['verifier'] ?? '',
     ]));
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
 
     $response = curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $error = curl_error($ch);
     curl_close($ch);
 
-    return json_decode((string)$response, true) ?? ['error' => 'Token exchange failed'];
+    if ($response === false) {
+        error_log('PocketSmith token exchange request failed: ' . $error);
+        return ['error' => 'Token exchange request failed'];
+    }
+    $result = json_decode($response, true);
+    if ($status < 200 || $status >= 300 || !is_array($result)) {
+        error_log('PocketSmith token exchange failed with HTTP status ' . $status);
+        return ['error' => 'Token exchange failed'];
+    }
+    return $result;
 }
 
 function pocketsmith_mcp_request(string $token, string $method, array $params = [], bool $raw = false): array {
@@ -187,12 +233,12 @@ function pocketsmith_mcp_request(string $token, string $method, array $params = 
     return ['status' => $direct['status'], 'response' => $direct['response_json']];
 }
 
-function pocketsmith_save_session(array $session): void {
+function pocketsmith_save_session(array $session, ?string $sessionDir = null): void {
     $config = pocketsmith_get_config();
-    $dir = $config['session_dir'] ?? __DIR__;
+    $dir = $sessionDir ?? $config['session_dir'];
 
-    if (!is_dir($dir)) {
-        mkdir($dir, 0755, true);
+    if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+        throw new RuntimeException('Unable to create session directory');
     }
 
     if (!isset($session['created_at'])) {
@@ -200,12 +246,15 @@ function pocketsmith_save_session(array $session): void {
     }
 
     $filename = rtrim($dir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ps_session.json';
-    file_put_contents($filename, base64_encode(json_encode($session)));
+    $json = json_encode($session);
+    if ($json === false || file_put_contents($filename, base64_encode($json), LOCK_EX) === false) {
+        throw new RuntimeException('Unable to save session');
+    }
 }
 
-function pocketsmith_load_session(): array {
+function pocketsmith_load_session(?string $sessionDir = null): array {
     $config = pocketsmith_get_config();
-    $dir = $config['session_dir'] ?? __DIR__;
+    $dir = $sessionDir ?? $config['session_dir'];
     $filename = rtrim($dir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ps_session.json';
 
     if (!file_exists($filename)) {
@@ -234,9 +283,17 @@ function pocketsmith_get_valid_token(): ?string {
     return (string)$session['access_token'];
 }
 
+function pocketsmith_format_html(string $body): string {
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+        . "<meta charset=\"utf-8\">\n<title>PocketSmith bridge response</title>\n"
+        . "</head>\n<body>\n<pre>"
+        . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+        . "</pre>\n</body>\n</html>\n";
+}
+
 // Forwards query params (minus bridge-control keys) as MCP tool arguments, so any tool's own filters just work.
 function pocketsmith_build_tool_args(array $get): array {
-    $reserved = ['action', 'secret', 'bot_token'];
+    $reserved = ['action', 'secret', 'bot_token', 'output_format'];
     $intFields = [
         'user_id', 'page', 'interval', 'account_id', 'category_id',
         'transaction_account_id', 'uncategorised', 'needs_review',

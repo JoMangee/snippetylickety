@@ -17,6 +17,46 @@ Local actions handled by the bridge:
 
 All other actions are treated as PocketSmith MCP tool names and passed through directly.
 
+## MCP version and discovery limitations
+
+As checked on 29 November 2026, PocketSmith's
+[MCP documentation](https://developers.pocketsmith.com/docs/pocketsmith-mcp-server)
+and [developer changelog](https://developers.pocketsmith.com/changelog) do not
+identify a public MCP-server release version or MCP-specific release history.
+The API documentation's `v2.0` label is not an MCP server version.
+
+An MCP client can negotiate a protocol version using `initialize`; the response
+may also report a server implementation version in `serverInfo.version`. These
+are separate from one another. The bridge currently does not perform that
+initialization, so it cannot report either value. The read-only MCP endpoint
+requires authentication even for initialization.
+
+`action=list_tools` is a hard-coded bridge list, not live server discovery; it
+may be incomplete or out of date. Check PocketSmith's MCP documentation for
+the current tool list. The bridge also does not currently detect upstream
+protocol, authentication, or tool changes automatically.
+
+The read-only server's
+[OAuth metadata](https://mcp-readonly.pocketsmith.com/.well-known/oauth-authorization-server)
+currently advertises dynamic client registration and PKCE, but no server version.
+The previous bridge used a developer key as the MCP OAuth client ID; we know
+that did not match the service when checked, but do not know when or whether the
+service changed relative to that implementation.
+
+## HTML response format
+
+Responses are JSON by default. Add `output_format=html` to wrap a response in an
+HTML document with a `<pre>` element containing the escaped response text:
+
+```
+?action=session_status&bot_token=<TOKEN>&output_format=html
+?action=list_transactions&user_id=85571&bot_token=<TOKEN>&output_format=html
+```
+
+The HTTP status and response data are unchanged, and OAuth redirects remain
+redirects. The HTML representation also wraps text error responses. The format
+parameter is handled by the bridge and is not sent to PocketSmith.
+
 ## Tool Naming (Important)
 
 Use PocketSmith MCP tool names exactly as documented, using underscore style.
@@ -36,7 +76,7 @@ Do not use dot notation here:
 
 ## Filtering, Search & Pagination
 
-Any query param besides `action`, `secret`, and `bot_token` is forwarded directly as an
+Any query param besides `action`, `secret`, `bot_token`, and `output_format` is forwarded directly as an
 argument to the MCP tool (see `pocketsmith_build_tool_args()` in `includes/pocketsmith.php`).
 `user_id`, `page`, `interval`, `account_id`, `category_id`, `transaction_account_id`,
 `uncategorised`, `needs_review`, `since_id`, `per_page`, and `limit` are cast to integers;
@@ -133,6 +173,13 @@ Request:
 `?action=auth&secret=YOUR_SECRET`
 
 This redirects to PocketSmith OAuth and back with `?code=...`.
+The bridge registers an OAuth client with the read-only MCP server on first use and
+stores its client ID in the session. A PocketSmith developer API key is not the MCP
+OAuth client ID. The redirect URI must match `POCKETSMITH_REDIRECT_URI` exactly.
+Re-run authentication after deploying this change to register the client.
+
+The bot token only authenticates requests to this bridge; it is not a PocketSmith
+OAuth access token and cannot be passed directly to the MCP server.
 
 ### 3. Verify saved session
 
@@ -199,6 +246,25 @@ Fix:
 - run `action=auth`
 - check `action=session_debug`
 
+### OAuth `missing client_id` or client registration failure
+
+Deploy the updated bridge and run `action=auth` with the full secret. The bridge
+registers a client with PocketSmith's MCP server and uses its returned client ID
+for authorization and token exchange. Check that the redirect URI is configured
+and that the server can reach `https://mcp-readonly.pocketsmith.com/oauth/register`.
+If registration fails, the bridge returns an HTTP error rather than redirecting.
+
+### Testing authentication safely
+
+`test_pocketsmith.php` checks the OAuth URL and PKCE locally, using an isolated
+temporary session. It does not initiate OAuth or contact the MCP server by default,
+and does not test whether a client has actually been registered. Its `token`
+query parameter is not an OAuth login and is not used. It also checks that PHP's
+cURL extension is available. To make live MCP calls,
+run `php test_pocketsmith.php --token=YOUR_POCKETSMITH_ACCESS_TOKEN --user_id=ID`
+from a trusted CLI environment; this token is not the bridge bot token. Live tests
+report success or failure without printing financial responses.
+
 ### `Method not found`
 
 Cause:
@@ -224,7 +290,6 @@ Fix:
 
 Required:
 
-- `POCKETSMITH_DEVELOPER_KEY`
 - `POCKETSMITH_REDIRECT_URI`
 - `POCKETSMITH_BOT_SECRET`
 

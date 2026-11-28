@@ -2,13 +2,17 @@
 // Lightweight public test for PocketSmith MCP bridge
 require_once __DIR__ . '/includes/pocketsmith.php';
 
+if (PHP_SAPI !== 'cli') {
+    header('Content-Type: text/plain; charset=utf-8');
+}
+$failures = 0;
 function pass($msg) { echo "[PASS] $msg\n"; }
-function fail($msg) { echo "[FAIL] $msg\n"; }
+function fail($msg) { global $failures; $failures++; echo "[FAIL] $msg\n"; }
 
 // 1. Environment Loader Test
 $config = pocketsmith_get_config();
 if (is_array($config)) {
-    $required = ['developer_key', 'redirect_uri', 'bot_secret'];
+    $required = ['redirect_uri', 'bot_secret'];
     $missing = array_filter($required, fn($k) => empty($config[$k]));
     if (empty($missing)) {
         pass("Environment loader: required keys present");
@@ -18,11 +22,24 @@ if (is_array($config)) {
 } else {
     fail("Environment loader: config not array");
 }
+if (filter_var($config['redirect_uri'], FILTER_VALIDATE_URL)
+    && in_array(parse_url($config['redirect_uri'], PHP_URL_SCHEME), ['http', 'https'], true)) {
+    pass("OAuth configuration: redirect URI is an HTTP(S) URL");
+} else {
+    fail("OAuth configuration: POCKETSMITH_REDIRECT_URI must be an HTTP(S) URL");
+}
+if (function_exists('curl_init')) {
+    pass("OAuth and MCP requests: PHP cURL extension available");
+} else {
+    fail("OAuth and MCP requests: PHP cURL extension is missing");
+}
 
 // 2. PKCE Generation Test
 $pkce = function_exists('pocketsmith_generate_pkce') ? pocketsmith_generate_pkce() : null;
-if ($pkce && isset($pkce['verifier'], $pkce['challenge'])) {
-    pass("PKCE generation: structure OK");
+if ($pkce && isset($pkce['verifier'], $pkce['challenge'])
+    && preg_match('/^[A-Za-z0-9._~-]{43,128}$/', $pkce['verifier'])
+    && $pkce['challenge'] === rtrim(strtr(base64_encode(hash('sha256', $pkce['verifier'], true)), '+/', '-_'), '=')) {
+    pass("PKCE generation: verifier and S256 challenge OK");
 } else {
     fail("PKCE generation: structure missing");
 }
@@ -30,8 +47,16 @@ if ($pkce && isset($pkce['verifier'], $pkce['challenge'])) {
 // 3. OAuth URL Generation Test
 if (function_exists('pocketsmith_auth_url')) {
     $url = pocketsmith_auth_url('dummy', 'https://example.com', 'challenge', 'state');
-    if (is_string($url) && strpos($url, 'https://mcp-readonly.pocketsmith.com/oauth/authorize?') === 0) {
-        pass("OAuth URL generation: format OK");
+    $params = [];
+    parse_str((string)parse_url($url, PHP_URL_QUERY), $params);
+    if (strpos($url, 'https://mcp-readonly.pocketsmith.com/oauth/authorize?') === 0
+        && ($params['client_id'] ?? null) === 'dummy'
+        && ($params['redirect_uri'] ?? null) === 'https://example.com'
+        && ($params['code_challenge'] ?? null) === 'challenge'
+        && ($params['code_challenge_method'] ?? null) === 'S256'
+        && ($params['response_type'] ?? null) === 'code'
+        && ($params['state'] ?? null) === 'state') {
+        pass("OAuth URL generation: client ID, redirect, PKCE and state OK");
     } else {
         fail("OAuth URL generation: format invalid");
     }
@@ -40,25 +65,47 @@ if (function_exists('pocketsmith_auth_url')) {
 }
 
 // 4. Session Management Test
-$dummySession = ['test' => 'value'];
-pocketsmith_save_session($dummySession);
-$loaded = pocketsmith_load_session();
-if ($loaded && $loaded['test'] === 'value') {
-    pass("Session save/load: round-trip OK");
-} else {
-    fail("Session save/load: round-trip failed");
+$tempDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'pocketsmith-test-' . bin2hex(random_bytes(16));
+try {
+    pocketsmith_save_session(['test' => 'value'], $tempDir);
+    $loaded = pocketsmith_load_session($tempDir);
+    if (($loaded['test'] ?? null) === 'value') {
+        pass("Session save/load: isolated round-trip OK");
+    } else {
+        fail("Session save/load: round-trip failed");
+    }
+} finally {
+    $tempFile = $tempDir . DIRECTORY_SEPARATOR . 'ps_session.json';
+    if (is_file($tempFile) && !unlink($tempFile)) {
+        fail("Session test: temporary file cleanup failed");
+    }
+    if (is_dir($tempDir) && !rmdir($tempDir)) {
+        fail("Session test: temporary directory cleanup failed");
+    }
 }
 
 // 5. MCP Request Signature Test (no real API call)
 if (function_exists('pocketsmith_mcp_request')) {
-    try {
-        $result = pocketsmith_mcp_request('dummy_token', 'accounts.list', []);
-        pass("MCP request: function signature OK (no real call expected)");
-    } catch (Throwable $e) {
-        pass("MCP request: function signature OK (exception expected for dummy values)");
+    $signature = new ReflectionFunction('pocketsmith_mcp_request');
+    if ($signature->getNumberOfRequiredParameters() === 2 && $signature->getNumberOfParameters() === 4) {
+        pass("MCP request: function signature OK (no API call)");
+    } else {
+        fail("MCP request: unexpected function signature");
     }
 } else {
     fail("MCP request: function missing");
+}
+
+// HTML output must preserve the response as text, not executable markup.
+$html = pocketsmith_format_html("{\"text\":\"<script>&\\\"\"}");
+if (strpos($html, '<!doctype html>') === 0
+    && strpos($html, '<pre>') !== false
+    && strpos($html, '&lt;script&gt;&amp;') !== false
+    && strpos($html, '<script>') === false
+    && strpos($html, '</pre>') !== false) {
+    pass("HTML output: complete document with escaped response in pre");
+} else {
+    fail("HTML output: missing wrapper or unsafe escaping");
 }
 
 // --- pocketsmith_build_tool_args() Unit Tests ---
@@ -66,6 +113,7 @@ $builtArgs = pocketsmith_build_tool_args([
     'action' => 'list_transactions',
     'secret' => 'topsecret',
     'bot_token' => 'abc123',
+    'output_format' => 'html',
     'user_id' => '85571',
     'account_id' => '99',
     'limit' => '5',
@@ -73,7 +121,7 @@ $builtArgs = pocketsmith_build_tool_args([
     'search' => ' groceries ',
     'tags' => ['a', 'b'],
 ]);
-if (!isset($builtArgs['action'], $builtArgs['secret'], $builtArgs['bot_token'])) {
+if (!isset($builtArgs['action']) && !isset($builtArgs['secret']) && !isset($builtArgs['bot_token']) && !isset($builtArgs['output_format'])) {
     pass("build_tool_args: reserved keys excluded");
 } else {
     fail("build_tool_args: reserved keys leaked through: " . json_encode($builtArgs));
@@ -162,7 +210,7 @@ if (count($byPage) === 1 && $byPage[0]['id'] === 2) {
 //   php test_pocketsmith.php --token=YOUR_ACCESS_TOKEN --user_id=85571
 $cliToken = null;
 $cliUserId = null;
-foreach ($argv as $arg) {
+foreach (PHP_SAPI === 'cli' ? $argv : [] as $arg) {
     if (strpos($arg, '--token=') === 0) {
         $cliToken = substr($arg, 8);
     } elseif (strpos($arg, '--user_id=') === 0) {
@@ -170,8 +218,7 @@ foreach ($argv as $arg) {
     }
 }
 
-$session = pocketsmith_load_session();
-$token = $cliToken ?: ($session['access_token'] ?? null);
+$token = $cliToken;
 $userId = $cliUserId;
 
 if (!empty($token)) {
@@ -199,21 +246,18 @@ if (!empty($token)) {
 
     foreach ($calls as $method => $args) {
         $result = pocketsmith_mcp_request($token, $method, $args);
-        if (isset($result['response']['result'])) {
+        if (($result['status'] ?? 0) >= 200 && ($result['status'] ?? 0) < 300
+            && isset($result['response']['result']) && empty($result['response']['result']['isError'])) {
             pass("MCP $method: response OK (args: " . json_encode($args) . ")");
-            // Dump the response shape/snippet so the real MCP envelope can be confirmed for filter/unwrap logic.
-            $resultData = $result['response']['result'];
-            $topKeys = is_array($resultData) ? array_keys($resultData) : [];
-            echo "        top-level keys: " . json_encode($topKeys) . "\n";
-            echo "        snippet: " . substr(json_encode($resultData), 0, 400) . "\n";
-        } elseif (isset($result['response']['error'])) {
-            fail("MCP $method: error: " . $result['response']['error']['message']);
         } else {
-            fail("MCP $method: unexpected response: " . substr(json_encode($result['response']), 0, 300));
+            fail("MCP $method: request failed (HTTP " . ($result['status'] ?? 0) . ")");
         }
     }
 } else {
-    echo "[INFO] No access token found. Supply one with --token=YOUR_TOKEN [--user_id=ID], or authenticate via the web interface first.\n";
+    echo "[INFO] No live MCP calls were made. For CLI tests supply --token=YOUR_POCKETSMITH_ACCESS_TOKEN [--user_id=ID]. A bridge bot token is not an OAuth access token.\n";
 }
 
-echo "All tests complete. No secrets were output.\n";
+echo $failures ? "Tests complete: $failures failure(s).\n" : "All tests passed. No secrets were output.\n";
+if ($failures && PHP_SAPI === 'cli') {
+    exit(1);
+}

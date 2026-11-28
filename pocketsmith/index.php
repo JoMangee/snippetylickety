@@ -8,6 +8,16 @@ if (!file_exists($includePath)) {
 }
 require_once $includePath;
 
+if (($_GET['output_format'] ?? '') === 'html') {
+    ob_start(function (string $body): string {
+        if ($body === '') {
+            return $body;
+        }
+        header('Content-Type: text/html; charset=utf-8');
+        return pocketsmith_format_html($body);
+    });
+}
+
 $config = pocketsmith_get_config();
 $action = $_GET['action'] ?? '';
 $secret = $_GET['secret'] ?? '';
@@ -49,7 +59,7 @@ if ($action === 'health') {
 
 // Issue short-lived bot token (requires full secret)
 if ($action === 'bot_token') {
-    if (!hash_equals($botSecret, $secret)) {
+    if ($botSecret === '' || !hash_equals($botSecret, $secret)) {
         header('Content-Type: application/json');
         http_response_code(403);
         echo json_encode(['error' => 'Unauthorized - Invalid secret']);
@@ -141,7 +151,7 @@ if ($action !== 'health' && empty($action) && !isset($_GET['code'])) {
 
 if ($action === 'auth' || (empty($action) && !isset($_GET['code']))) {
     // OAuth initiation remains privileged: full secret only.
-    if (!hash_equals($botSecret, $secret)) {
+    if ($botSecret === '' || !hash_equals($botSecret, $secret)) {
         header('Content-Type: application/json');
         die(json_encode([
             'error' => 'Unauthorized - Invalid secret',
@@ -150,45 +160,50 @@ if ($action === 'auth' || (empty($action) && !isset($_GET['code']))) {
             'config_secret_length' => strlen($config['bot_secret'] ?? '')
         ]));
     }
-    $pkce = pocketsmith_generate_pkce(); // STANDARDIZED: pocketsmith_generate_pkce (PKCE)
+    if (empty($config['redirect_uri'])) {
+        http_response_code(500);
+        exit('OAuth configuration error: POCKETSMITH_REDIRECT_URI is required.');
+    }
+    $session = pocketsmith_load_session();
+    if (empty($session['oauth_client_id']) || ($session['oauth_redirect_uri'] ?? '') !== $config['redirect_uri']) {
+        $registration = pocketsmith_register_client($config['redirect_uri']);
+        if (isset($registration['error'])) {
+            http_response_code(502);
+            exit($registration['error']);
+        }
+        $session['oauth_client_id'] = $registration['client_id'];
+        $session['oauth_redirect_uri'] = $config['redirect_uri'];
+    }
+    $pkce = pocketsmith_generate_pkce();
     $auth_state = bin2hex(random_bytes(16));
-    pocketsmith_save_session(['verifier' => $pkce['verifier'], 'state' => $auth_state]);
-    $params = [
-        'client_id' => $config['developer_key'],
-        'redirect_uri' => $config['redirect_uri'],
-        'response_type' => 'code',
-        'code_challenge' => $pkce['challenge'],
-        'code_challenge_method' => 'S256',
-        'mode' => 'readonly',
-        'state' => $auth_state,
-    ];
-    header("Location: https://mcp-readonly.pocketsmith.com/oauth/authorize?" . http_build_query($params));
+    $session['verifier'] = $pkce['verifier'];
+    $session['state'] = $auth_state;
+    pocketsmith_save_session($session);
+    header('Location: ' . pocketsmith_auth_url($session['oauth_client_id'], $config['redirect_uri'], $pkce['challenge'], $auth_state));
     exit;
 }
 
 if (isset($_GET['code'])) {
     $session = pocketsmith_load_session();
-    $ch = curl_init("https://mcp-readonly.pocketsmith.com/oauth/token");
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([
-        'grant_type' => 'authorization_code',
-        'client_id' => $config['developer_key'],
-        'code' => $_GET['code'],
-        'redirect_uri' => $config['redirect_uri'],
-        'code_verifier' => $session['verifier'] ?? '',
-    ]));
-    $result = json_decode(curl_exec($ch), true);
-    curl_close($ch);
+    if (!is_string($_GET['code']) || !isset($_GET['state']) || !is_string($_GET['state'])
+        || empty($session['state']) || !hash_equals($session['state'], $_GET['state'])
+        || empty($session['verifier']) || empty($session['oauth_client_id'])
+        || ($session['oauth_redirect_uri'] ?? '') !== $config['redirect_uri']) {
+        http_response_code(400);
+        exit('OAuth callback invalid or expired. Start authentication again.');
+    }
+    $result = pocketsmith_exchange_token($_GET['code']);
     $token = $result['session']['access_token'] ?? $result['access_token'] ?? null;
     if ($token) {
         $session['access_token'] = $token;
         $session['expires_in'] = $result['session']['expires_in'] ?? $result['expires_in'] ?? 3600;
         $session['created_at'] = time();
+        unset($session['state'], $session['verifier']);
         pocketsmith_save_session($session);
         echo "Authenticated!";
     } else {
-        echo "Handshake failed";
+        http_response_code(502);
+        echo "OAuth token exchange failed. Start authentication again and check server logs.";
     }
     exit;
 }
